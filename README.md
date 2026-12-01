@@ -6,6 +6,7 @@ Each client is generated from the ABI of a product release and published to npm 
 | Product | npm | PyPI |
 | --- | --- | --- |
 | Confidential KV | `@calimero-network/confidential-kv` | `calimero-confidential-kv` |
+| Private Inference | none yet | `calimero-private-inference` |
 
 ## Use
 
