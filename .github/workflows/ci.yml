@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  # Every product's clients: generated from its newest ABI (client.sh check), then typechecked,
+  # tested and packed as the release packs them.
+  clients:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Generated from the newest ABI
+        env:
+          MEROCTL_ROOT: ${{ runner.temp }}/meroctl
+        run: for abi in */abi; do scripts/client.sh check "${abi%/abi}"; done
+
+      - name: Typecheck and tests
+        run: for abi in */abi; do scripts/client.sh test "${abi%/abi}"; done
+
+      - name: Pack
+        run: for abi in */abi; do scripts/client.sh pack "${abi%/abi}" "$RUNNER_TEMP/pack/${abi%/abi}"; done
+
+  # client.sh on a Python-only and a JS-only client (scripts/client-test.sh).
+  tooling:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: client.sh language checks
+        run: scripts/client-test.sh
