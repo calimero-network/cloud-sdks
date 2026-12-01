@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "calimero-private-inference"
+# scripts/client.sh gen stamps it and the mero-py floor from the newest ABI in ../abi.
+version = "0.1.0"
+description = "Typed client for Calimero's Private Inference, on mero-py"
+readme = "README.md"
+license = "MIT"
+authors = [{name = "Calimero Network", email = "support@calimero.network"}]
+requires-python = ">=3.9"
+dependencies = ["mero-py>=1.0.0rc39"]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.urls]
+Repository = "https://github.com/calimero-network/cloud-sdks/tree/master/private-inference/py"
+
+[tool.setuptools]
+packages = ["calimero_private_inference"]
