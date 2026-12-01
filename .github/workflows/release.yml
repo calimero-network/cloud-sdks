@@ -1,0 +1,177 @@
+name: Release
+
+# A push to master that adds <product>/abi/<version>.json publishes that product's clients at its
+# newest ABI's version: npm @calimero-network/<product> and PyPI calimero-<product>. A run by hand
+# re-releases one product. `pack` builds them with no token; `publish` (environment `release`,
+# trusted publishing) uploads them, and runs only while the repository variable PUBLISH_CLIENTS is `true`.
+
+on:
+  push:
+    branches: [master]
+    paths: ["*/abi/*.json"]
+  workflow_dispatch:
+    inputs:
+      product:
+        description: The product directory to release, e.g. confidential-kv
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      products: ${{ steps.plan.outputs.products }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Plan
+        id: plan
+        env:
+          BEFORE: ${{ github.event.before }}
+          PRODUCT: ${{ inputs.product }}
+        run: |
+          set -euo pipefail
+          if [ -n "$PRODUCT" ]; then
+            products=$PRODUCT
+          else
+            products=$(git diff --diff-filter=A --name-only "$BEFORE" "$GITHUB_SHA" -- '*/abi/*.json' | cut -d/ -f1 | sort -u)
+          fi
+          plan='[]'
+          for product in $products; do
+            read -r version _ < <(scripts/client.sh version "$product")
+            plan=$(jq -c --arg p "$product" --arg v "$version" '. + [{product: $p, version: $v}]' <<<"$plan")
+          done
+          echo "Plan: $plan"
+          echo "products=$plan" >> "$GITHUB_OUTPUT"
+
+  # Packed with no token and no environment, so nothing the build runs can reach the publish
+  # token; npm ci runs no install script and the Python build uses only hash-pinned tools.
+  pack:
+    needs: plan
+    if: needs.plan.outputs.products != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.products) }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: "24"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Pack
+        env:
+          PRODUCT: ${{ matrix.product }}
+        run: scripts/client.sh pack "$PRODUCT" "$RUNNER_TEMP/dist"
+
+      - name: Checksums
+        working-directory: ${{ runner.temp }}/dist
+        run: sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS" && mv "$RUNNER_TEMP/SHA256SUMS" .
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: clients-${{ matrix.product }}-${{ matrix.version }}
+          path: ${{ runner.temp }}/dist/*
+          if-no-files-found: error
+
+  # Publishes what pack built with trusted publishing (OIDC, no token): each package names this
+  # repository, this workflow and environment `release` as its publisher. It runs no project code.
+  publish:
+    needs: [plan, pack]
+    if: vars.PUBLISH_CLIENTS == 'true' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.products) }}
+    concurrency:
+      group: release-${{ matrix.product }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: clients-${{ matrix.product }}-${{ matrix.version }}
+          path: dist
+
+      # Exactly the files pack wrote, by sum, named for this product at the planned version
+      # (PEP 440 for Python), with the package names inside matching.
+      - name: Verify
+        id: verify
+        working-directory: dist
+        env:
+          PRODUCT: ${{ matrix.product }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          sha256sum -c SHA256SUMS
+          py_version=$(sed -E 's/-rc\.?/rc/; s/-beta\.?/b/; s/-alpha\.?/a/' <<<"$VERSION")
+          module=calimero_${PRODUCT//-/_}
+          tarball=calimero-network-$PRODUCT-$VERSION.tgz
+          sdist=$module-$py_version.tar.gz wheel=$module-$py_version-py3-none-any.whl
+          want=(SHA256SUMS)
+          if [ -f "$tarball" ]; then
+            [ "$(tar -xzOf "$tarball" package/package.json | jq -r '.name + "@" + .version')" = "@calimero-network/$PRODUCT@$VERSION" ] ||
+              { echo "::error::$tarball is not @calimero-network/$PRODUCT@$VERSION"; exit 1; }
+            want+=("$tarball")
+            echo "npm=true" >> "$GITHUB_OUTPUT"
+          fi
+          if [ -f "$sdist" ] || [ -f "$wheel" ]; then
+            [ "$(unzip -p "$wheel" "$module-$py_version.dist-info/METADATA" | sed -n 's/^Name: //p;s/^Version: //p' | paste -sd' ' -)" = "calimero-$PRODUCT $py_version" ] ||
+              { echo "::error::the wheel is not calimero-$PRODUCT $py_version"; exit 1; }
+            want+=("$sdist" "$wheel")
+            echo "pypi=true" >> "$GITHUB_OUTPUT"
+          fi
+          [ "${#want[@]}" -gt 1 ] || { echo "::error::the artifact holds no package"; exit 1; }
+          got=$(find . -type f | sed 's|^\./||' | sort)
+          expected=$(printf '%s\n' "${want[@]}" | sort)
+          [ "$got" = "$expected" ] || { echo "::error::the artifact holds $(tr '\n' ' ' <<<"$got"), not $(tr '\n' ' ' <<<"$expected")"; exit 1; }
+          if [ -f "$tarball" ]; then
+            mkdir ../npm
+            mv "$tarball" ../npm/
+          fi
+          rm SHA256SUMS
+
+      # Node 24's npm publishes with trusted publishing (OIDC) and provenance.
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: steps.verify.outputs.npm == 'true'
+        with:
+          node-version: "24"
+
+      - name: Publish to npm
+        if: steps.verify.outputs.npm == 'true'
+        env:
+          PRODUCT: ${{ matrix.product }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          set -euo pipefail
+          name=@calimero-network/$PRODUCT
+          if [ "$(npm view "$name@$VERSION" version 2>/dev/null || true)" = "$VERSION" ]; then
+            echo "::notice::$name@$VERSION is on npm already"
+          else
+            npm publish npm/*.tgz --access public --provenance --ignore-scripts
+          fi
+
+      - name: Publish to PyPI
+        if: steps.verify.outputs.pypi == 'true'
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist
+          skip-existing: true
